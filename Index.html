@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hollow Signal</title>
+<style>
+  body{margin:0;background:#05080a;color:#cde;font-family:system-ui,sans-serif;overflow:hidden}
+  #info{position:fixed;top:12px;left:12px;right:12px;font-size:15px}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<div id="info">Hollow Signal: movement test. Open this page in your headset's browser and press Enter VR.</div>
+<script type="module">
+import * as THREE from 'three';
+import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+/*PHYSICS-START*/
+const CFG = { bodyR:0.18, bodyDrop:0.55, handR:0.06, armScale:1.1, maxArm:1.3, breakDist:0.45,
+              jump:1.15, maxSpeed:7, gravity:9.81, slide:1.2 };
+
+// Level: [centre x,y,z, size x,y,z, colour, climbable]
+const LEVEL = [
+  [0,-0.25,0, 14,0.5,14, 0x3a4044],
+  [0,2,7.25, 14,4,0.5, 0x33393c], [0,2,-7.25, 14,4,0.5, 0x33393c],
+  [7.25,2,0, 0.5,4,14, 0x33393c], [-7.25,2,0, 0.5,4,14, 0x33393c],
+  [-4,1.25,5, 3,2.5,0.4, 0x9a6212, true],        // orange climbing wall
+  [-4,2.4,6.1, 3,0.2,1.8, 0x2c3a37],             // balcony
+  [2,0.2,2, 1.2,0.4,1.2, 0x2c3a37], [3.5,0.45,3, 1.2,0.9,1.2, 0x2c3a37],
+  [5,0.75,4, 1.2,1.5,1.2, 0x2c3a37],
+  [2.3,0.5,-3, 0.2,1,4, 0x26332f], [3.7,0.5,-3, 0.2,1,4, 0x26332f],  // vent tunnel
+  [3,1.1,-3, 1.6,0.2,4, 0x26332f]
+];
+const BOXES = LEVEL.map(b => ({
+  min:[b[0]-b[3]/2, b[1]-b[4]/2, b[2]-b[5]/2],
+  max:[b[0]+b[3]/2, b[1]+b[4]/2, b[2]+b[5]/2], climb:!!b[7] }));
+
+const add=(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]];
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+const mul=(a,s)=>[a[0]*s,a[1]*s,a[2]*s];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const len=a=>Math.hypot(a[0],a[1],a[2]);
+
+// Push a sphere out of every box it overlaps.
+function resolve(p, r){
+  let normal=null, box=null;
+  for(const b of BOXES){
+    const c=[0,1,2].map(i=>Math.min(Math.max(p[i],b.min[i]),b.max[i]));
+    const d=sub(p,c), dist=len(d);
+    if(dist>=r) continue;
+    let n;
+    if(dist>1e-6){ n=mul(d,1/dist); p=add(c,mul(n,r)); }
+    else { // centre is inside the box: leave by the nearest face
+      let best=Infinity, axis=0, side=1;
+      for(let i=0;i<3;i++){
+        if(p[i]-b.min[i]<best){best=p[i]-b.min[i];axis=i;side=-1;}
+        if(b.max[i]-p[i]<best){best=b.max[i]-p[i];axis=i;side=1;}
+      }
+      n=[0,0,0]; n[axis]=side; p=p.slice();
+      p[axis]=(side>0?b.max[axis]:b.min[axis])+side*r;
+    }
+    normal=n; box=b;
+  }
+  return {p, normal, box};
+}
+
+// Move in small steps so fast movement cannot tunnel through walls.
+function moveSphere(p, move, r, stopOnHit){
+  const steps=Math.max(1,Math.ceil(len(move)/(r*0.5)));
+  const step=mul(move,1/steps);
+  let normal=null, box=null;
+  for(let i=0;i<steps;i++){
+    const hit=resolve(add(p,step), r);
+    p=hit.p;
+    if(hit.normal){ normal=hit.normal; box=hit.box; if(stopOnHit) break; }
+  }
+  return {p, normal, box};
+}
+
+// The body is two spheres: one at the head, one below it.
+function moveBody(head, move){
+  const drop=CFG.bodyDrop-CFG.bodyR;
+  const steps=Math.max(1,Math.ceil(len(move)/(CFG.bodyR*0.5)));
+  const step=mul(move,1/steps);
+  let p=head, normal=null;
+  for(let i=0;i<steps;i++){
+    p=add(p,step);
+    const low=resolve([p[0],p[1]-drop,p[2]], CFG.bodyR);
+    if(low.normal){ p=[low.p[0],low.p[1]+drop,low.p[2]]; normal=low.normal; }
+    const high=resolve(p, CFG.bodyR);
+    if(high.normal){ p=high.p; normal=high.normal; }
+  }
+  return {p, normal};
+}
+
+function createPlayer(){
+  const newHand=()=>({pos:null, planted:false, anchor:null, normal:null, climb:false, gripping:false});
+  return { origin:[0,0,0], vel:[0,0,0], hands:[newHand(),newHand()], lastHead:null, history:[] };
+}
+
+// headLocal and handsLocal are tracked positions relative to the play space.
+function step(player, dt, headLocal, handsLocal, grips, onPlant){
+  const head=add(player.origin, headLocal);
+  if(!player.lastHead) player.lastHead=head;
+  const was=player.hands.some(h=>h.planted);
+
+  const pushes=player.hands.map((h,i)=>{
+    if(!handsLocal[i]){ h.planted=false; h.pos=null; return null; }
+    const shoulder=[head[0],head[1]-0.2,head[2]];
+    let reach=mul(sub(add(player.origin,handsLocal[i]),shoulder), CFG.armScale);
+    if(len(reach)>CFG.maxArm) reach=mul(reach,CFG.maxArm/len(reach));
+    const target=add(shoulder,reach);
+    if(!h.pos) h.pos=target;
+
+    if(h.planted){
+      const holding=grips[i]&&h.climb;
+      const lifted=dot(sub(target,h.anchor),h.normal)>0.01;
+      const letGo=h.gripping&&!grips[i];
+      if(len(sub(target,h.anchor))>CFG.breakDist || (!holding&&(lifted||letGo))){
+        h.planted=false; h.pos=h.anchor;
+      } else {
+        h.gripping=holding;
+        if(!holding && h.normal[1]<0.5){   // slide down walls
+          h.anchor=moveSphere(h.anchor,[0,-CFG.slide*dt,0],CFG.handR,false).p;
+          if(!resolve(h.anchor,CFG.handR+0.03).normal){ h.planted=false; h.pos=h.anchor; return null; }
+        }
+        return sub(h.anchor,target);
+      }
+    }
+
+    const hit=moveSphere(h.pos, sub(target,h.pos), CFG.handR, true);
+    h.pos=hit.p;
+    if(hit.normal){
+      h.planted=true; h.anchor=hit.p; h.normal=hit.normal; h.climb=hit.box.climb;
+      h.gripping=grips[i]&&h.climb;
+      if(onPlant) onPlant(i);
+      return sub(h.anchor,target);
+    }
+    return null;
+  });
+
+  const active=pushes.filter((p,i)=>p&&player.hands[i].planted);
+  const planted=active.length>0;
+  if(planted&&!was) player.history=[];
+
+  let move;
+  if(planted){
+    move=mul(active.reduce(add,[0,0,0]),1/active.length);
+    player.vel=[0,0,0];
+  } else {
+    if(was){ // launch with the recent average velocity
+      let total=[0,0,0], time=0;
+      for(let i=player.history.length-1;i>=0&&time<0.1;i--){
+        total=add(total,player.history[i].move); time+=player.history[i].dt;
+      }
+      let v=time>0?mul(total,1/time):[0,0,0];
+      if(len(v)>=0.4) v=mul(v,CFG.jump);
+      player.vel=v;
+    }
+    player.vel[1]-=CFG.gravity*dt;
+    if(len(player.vel)>CFG.maxSpeed) player.vel=mul(player.vel,CFG.maxSpeed/len(player.vel));
+    move=mul(player.vel,dt);
+  }
+
+  // Includes real-world head movement, so you cannot walk through walls.
+  const wanted=add(head,move);
+  const result=moveBody(player.lastHead, sub(wanted,player.lastHead));
+  player.origin=add(player.origin, sub(result.p,head));
+
+  if(planted){
+    player.history.push({move:sub(result.p,player.lastHead), dt});
+    if(player.history.length>32) player.history.shift();
+  } else if(result.normal){
+    const into=dot(player.vel,result.normal);
+    if(into<0) player.vel=sub(player.vel,mul(result.normal,into));
+    if(result.normal[1]>0.7) player.vel=mul(player.vel,Math.max(0,1-8*dt));
+  }
+  player.lastHead=result.p;
+}
+/*PHYSICS-END*/
+
+const renderer=new THREE.WebGLRenderer({antialias:true});
+renderer.setPixelRatio(window.devicePixelRatio);
+renderer.setSize(innerWidth,innerHeight);
+renderer.xr.enabled=true;
+document.body.append(renderer.domElement, VRButton.createButton(renderer));
+
+const scene=new THREE.Scene();
+scene.background=new THREE.Color(0x05080a);
+scene.fog=new THREE.Fog(0x05080a,3,18);
+const camera=new THREE.PerspectiveCamera(75,innerWidth/innerHeight,0.03,40);
+const rig=new THREE.Group();
+rig.add(camera);
+scene.add(rig, new THREE.HemisphereLight(0x8899aa,0x111111,0.8));
+
+for(const b of LEVEL){
+  const mesh=new THREE.Mesh(new THREE.BoxGeometry(b[3],b[4],b[5]),
+                            new THREE.MeshLambertMaterial({color:b[6]}));
+  mesh.position.set(b[0],b[1],b[2]);
+  scene.add(mesh);
+}
+function lamp(x,y,z,colour,power){
+  const light=new THREE.PointLight(colour,power,9);
+  light.position.set(x,y,z); scene.add(light); return light;
+}
+const main=lamp(0,3.2,0,0xbfd8ff,14);
+lamp(-4,3.2,3.5,0xff9940,9);
+lamp(3,2.2,-4,0xff2418,6);
+
+const fur=new THREE.MeshLambertMaterial({color:0x6b4830});
+const grips3=[0,1].map(i=>{ const g=renderer.xr.getControllerGrip(i); rig.add(g);
+  g.addEventListener('connected',e=>g.userData.source=e.data);
+  g.addEventListener('disconnected',()=>g.userData.source=null);
+  return g; });
+const handMeshes=[0,1].map(()=>{ const m=new THREE.Mesh(new THREE.SphereGeometry(CFG.handR,12,10),fur);
+  m.visible=false; scene.add(m); return m; });
+
+let player=createPlayer(), spawned=false, last=0;
+renderer.xr.addEventListener('sessionstart',()=>{ player=createPlayer(); spawned=false; });
+renderer.xr.addEventListener('sessionend',()=>{ rig.position.set(0,0,0); handMeshes.forEach(m=>m.visible=false); });
+
+function spawn(head){
+  player=createPlayer();
+  player.origin=[-head[0], CFG.bodyDrop+0.02-head[1], -1-head[2]];
+  spawned=true;
+}
+
+renderer.setAnimationLoop((time,frame)=>{
+  const dt=Math.min((time-last)/1000,0.05); last=time;
+  main.intensity = Math.random()<0.02 ? 3 : 14;   // failing lamp
+
+  const pose=frame && frame.getViewerPose(renderer.xr.getReferenceSpace());
+  if(pose && dt>0){
+    const p=pose.transform.position, head=[p.x,p.y,p.z];
+    if(!spawned || player.origin[1]+head[1] < -20) spawn(head);
+    const hands=grips3.map(g=>g.userData.source&&g.visible ? g.position.toArray() : null);
+    const held=grips3.map(g=>!!g.userData.source?.gamepad?.buttons[1]?.pressed);
+    step(player,dt,head,hands,held,i=>
+      grips3[i].userData.source?.gamepad?.hapticActuators?.[0]?.pulse(0.3,40));
+    rig.position.fromArray(player.origin);
+    handMeshes.forEach((m,i)=>{
+      const h=player.hands[i];
+      m.visible=!!h.pos;
+      if(h.pos) m.position.fromArray(h.planted?h.anchor:h.pos);
+    });
+  } else if(!renderer.xr.isPresenting){
+    camera.position.set(0,2.2,-5.5); camera.lookAt(-1,1,3);
+  }
+  renderer.render(scene,camera);
+});
+
+addEventListener('resize',()=>{
+  camera.aspect=innerWidth/innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth,innerHeight);
+});
+</script>
+</body>
+</html>
